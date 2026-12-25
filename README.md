@@ -192,6 +192,30 @@ A host can launch your app's MCP entrypoint like this:
 }
 ```
 
+## Updates while a session is open
+
+A host starts your server once and keeps it for days. Without help, that session
+goes on with the old version after an update. Opt in to have it follow:
+
+```rust
+use mcp_product_infra::{ServerConfig, Upgrade};
+
+let config = ServerConfig::new("todo", env!("CARGO_PKG_VERSION"), ".")
+    // Arguments that make your program exit at once with status 0.
+    .follow_upgrades(Upgrade::new(["--version"]));
+```
+
+Between two requests, or within a few seconds when idle, the server becomes the
+installed version. No request is lost, and the client learns that the tool list
+changed. State you keep in memory starts over. This works on Linux and macOS;
+on Windows the session keeps its version until it is reopened.
+
+Start your own helper processes from `Program::current().path()`, not from
+`std::env::current_exe()`: on Linux that stops working once the file is replaced.
+
+Apps with a resident owner (`SidecarConfig`) do not need this for their tool
+calls, because the owner already follows the installed build.
+
 ## Non-Rust apps
 
 A Rust crate does not mean only Rust apps can use the idea.

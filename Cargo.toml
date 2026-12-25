@@ -35,3 +35,11 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "app_v1"
+path = "tests/programs/app_v1.rs"
+
+[[example]]
+name = "app_v2"
+path = "tests/programs/app_v2.rs"

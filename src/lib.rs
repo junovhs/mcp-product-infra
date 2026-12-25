@@ -22,6 +22,7 @@ pub mod service_host;
 pub mod shell_guard;
 pub mod sidecar;
 pub mod types;
+pub mod upgrade;
 
 pub use activity::{ActivityLease, ActivityView};
 pub use adapters::{
@@ -46,3 +47,4 @@ pub use sidecar::{
 };
 pub use types::kinds;
 pub use types::{ExecutionPolicy, MutationKind, ToolContext, ToolError, ToolResult, ToolSpec};
+pub use upgrade::{Program, Upgrade};
