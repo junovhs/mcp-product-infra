@@ -12,8 +12,9 @@
   was started with.
 - `Program::current()`: where the running program is installed, right also after
   an update replaced it, when Linux's `current_exe()` ends in ` (deleted)`. Use
-  it to start helper processes. `replaced()` tells whether another build is
-  installed there now.
+  it to start helper processes. `installed()` is the file an update replaces,
+  which for an AppImage is another one, and `replaced()` tells whether another
+  build is there now.
 
 ## 0.3.0 - engineering mined from semmap's MCP; renamed to mcp-product-infra
 

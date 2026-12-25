@@ -40,35 +40,44 @@ impl Stamp {
 /// The program this process runs, and where its installed version is.
 #[derive(Debug)]
 pub struct Program {
-    file: PathBuf,
+    exe: PathBuf,
+    /// The AppImage that `exe` runs from.
+    image: Option<PathBuf>,
     was: Option<Stamp>,
 }
 
 impl Program {
-    /// The running program. Call it early on macOS and Windows, where a program
-    /// replaced before the first call cannot be told from the new one.
+    /// The running program. Call it early: a program replaced before the first
+    /// call can be told from the new one on Linux only, and not in an AppImage.
     pub fn current() -> &'static Self {
         static PROGRAM: OnceLock<Program> = OnceLock::new();
         PROGRAM.get_or_init(|| {
-            let file = std::env::current_exe().unwrap_or_default();
+            let exe = std::env::current_exe().unwrap_or_default();
             // Linux names the file it unlinked; its replacement has the plain name.
-            let file = match crate::sidecar::strip_deleted_marker(&file) {
+            let exe = match crate::sidecar::strip_deleted_marker(&exe) {
                 Some(plain) => plain,
-                None => file,
+                None => exe,
             };
-            // The running image itself, even when its file is gone.
-            #[cfg(target_os = "linux")]
-            let was = Stamp::at(Path::new("/proc/self/exe"));
-            #[cfg(not(target_os = "linux"))]
-            let was = Stamp::at(&file);
-            Self { file, was }
+            let image = image_of(&exe);
+            let was = match &image {
+                Some(image) => Stamp::at(image),
+                // The running image itself, even when its file is gone.
+                None if cfg!(target_os = "linux") => Stamp::at(Path::new("/proc/self/exe")),
+                None => Stamp::at(&exe),
+            };
+            Self { exe, image, was }
         })
     }
 
-    /// Where the program is installed: what to start for a helper process, also
-    /// after an update has replaced the running one.
+    /// What to start for a helper process, also after an update has replaced
+    /// the running program.
     pub fn path(&self) -> &Path {
-        &self.file
+        &self.exe
+    }
+
+    /// The file an update replaces: the program, or the AppImage it is in.
+    pub fn installed(&self) -> &Path {
+        self.image.as_deref().unwrap_or(&self.exe)
     }
 
     /// Whether another build is installed there now. False while there is no
@@ -78,9 +87,19 @@ impl Program {
     }
 
     fn replacement(&self) -> Option<Stamp> {
-        let now = Stamp::at(&self.file)?;
+        let now = Stamp::at(self.installed())?;
         (self.was.as_ref()? != &now).then_some(now)
     }
+}
+
+/// The AppImage `exe` runs from. Whatever an AppImage starts inherits its
+/// variables, so they count only for a program inside its folder.
+fn image_of(exe: &Path) -> Option<PathBuf> {
+    let folder = PathBuf::from(std::env::var_os("APPDIR")?)
+        .canonicalize()
+        .ok()?;
+    let image = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    (cfg!(target_os = "linux") && exe.starts_with(folder) && image.is_file()).then_some(image)
 }
 
 /// How a stdio server moves to a newly installed version of its program. See
@@ -127,6 +146,7 @@ mod unix {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
+    use std::process::Command;
     use std::sync::{mpsc, Arc, Mutex, MutexGuard};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -261,10 +281,14 @@ mod unix {
         /// Whether a finished install is waiting to be used.
         pub(crate) fn due(&self) -> bool {
             let program = Program::current();
+            // In a folder that is gone, most programs cannot start; a running one goes on.
+            if std::env::current_dir().is_err() {
+                return false;
+            }
             program
                 .replacement()
                 .is_some_and(|new| Some(&new) != self.refused.as_ref())
-                && std::fs::metadata(program.path()).is_ok_and(|meta| settled(&meta))
+                && std::fs::metadata(program.installed()).is_ok_and(|meta| settled(&meta))
         }
 
         /// Becomes the installed version, which then answers everything that
@@ -285,7 +309,7 @@ mod unix {
                 Err(why) => {
                     eprintln!(
                         "mcp: the new {} does not start ({why}); staying on this version",
-                        program.path().display()
+                        program.installed().display()
                     );
                     self.refused = Some(new);
                     return waiting();
@@ -311,8 +335,11 @@ mod unix {
                     if let Some(before) = &self.upgrade.before {
                         before();
                     }
-                    std::process::Command::new(program.path())
-                        .args(std::env::args_os().skip(1))
+                    let mut next = Command::new(program.installed());
+                    if program.image.is_some() {
+                        leave_image(&mut next);
+                    }
+                    next.args(std::env::args_os().skip(1))
                         .env(RESUME, file.as_raw_fd().to_string())
                         .exec()
                 }
@@ -338,7 +365,7 @@ mod unix {
 
     fn probe(program: &Program, upgrade: &Upgrade) -> io::Result<()> {
         let command = HandlerCommand {
-            command: program.path().display().to_string(),
+            command: program.installed().display().to_string(),
             args: upgrade
                 .probe
                 .iter()
@@ -351,6 +378,25 @@ mod unix {
             ProcessOutcome::Completed { status, .. } if status.success() => Ok(()),
             ProcessOutcome::Completed { status, .. } => Err(io::Error::other(status.to_string())),
             ProcessOutcome::TimedOut { .. } => Err(io::Error::other("it did not answer in time")),
+        }
+    }
+
+    /// An AppImage points the loader and more at the copies in its folder, which
+    /// the next one must not use.
+    fn leave_image(next: &mut Command) {
+        let folder = std::env::var("APPDIR").unwrap_or_default();
+        for (name, value) in std::env::vars_os() {
+            let Some(value) = value.to_str().filter(|v| v.contains(&folder)) else {
+                continue;
+            };
+            let rest: Vec<_> = value
+                .split(':')
+                .filter(|part| !part.contains(&folder))
+                .collect();
+            match rest.is_empty() {
+                true => next.env_remove(name),
+                false => next.env(name, rest.join(":")),
+            };
         }
     }
 

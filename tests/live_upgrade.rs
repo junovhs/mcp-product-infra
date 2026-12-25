@@ -5,6 +5,7 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -15,18 +16,12 @@ const SETTLE: Duration = Duration::from_millis(3200);
 const LONG: Duration = Duration::from_secs(25);
 
 fn built(version: &str) -> PathBuf {
+    // How deep a test program lies below `examples`' neighbours depends on Cargo's version.
     let test = std::env::current_exe().unwrap();
-    let app = test
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("examples")
-        .join(format!("app_v{version}"));
-    assert!(
-        app.is_file(),
-        "build it with `cargo build --examples`; a plain `cargo test` does"
-    );
-    app
+    test.ancestors()
+        .map(|dir| dir.join("examples").join(format!("app_v{version}")))
+        .find(|app| app.is_file())
+        .expect("build it with `cargo build --examples`; a plain `cargo test` does")
 }
 
 /// As dpkg and tar do: a new file under another name, then a rename. Another
@@ -51,11 +46,30 @@ struct Session {
     program: PathBuf,
 }
 
+/// An AppImage opens a folder for its program and says so in two variables.
+fn app_image(version: &str, dir: &Path) -> PathBuf {
+    let folder = dir.join(format!("mount{version}"));
+    std::fs::create_dir(&folder).unwrap();
+    install(&built(version), &folder.join("app"));
+    let image = dir.join(format!("v{version}.AppImage"));
+    let (at, folder) = (
+        dir.join("app").display().to_string(),
+        folder.display().to_string(),
+    );
+    std::fs::write(&image, format!("#!/bin/sh\nexport APPIMAGE='{at}' APPDIR='{folder}' LIBS=\"{folder}/lib:$LIBS\"\nexec '{folder}/app' \"$@\"\n")).unwrap();
+    std::fs::set_permissions(&image, PermissionsExt::from_mode(0o755)).unwrap();
+    image
+}
+
 impl Session {
     fn open() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        Self::open_in(dir, &built("1"))
+    }
+
+    fn open_in(dir: tempfile::TempDir, first: &Path) -> Self {
         let program = dir.path().canonicalize().unwrap().join("app");
-        install(&built("1"), &program);
+        install(first, &program);
         let mut child = Command::new(&program)
             .arg("--mcp")
             .stdin(Stdio::piped())
@@ -196,7 +210,7 @@ fn a_new_version_that_does_not_start_is_left_alone() {
     let mut session = Session::open();
     let broken = session.program.with_extension("broken");
     std::fs::write(&broken, "#!/bin/sh\nexit 3\n").unwrap();
-    std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&broken, PermissionsExt::from_mode(0o755)).unwrap();
     install(&broken, &session.program);
     std::thread::sleep(SETTLE);
     session.call(1, json!({}));
@@ -215,4 +229,31 @@ fn a_new_version_that_does_not_start_is_left_alone() {
     assert_eq!(frames[0]["method"], CHANGED);
     assert_eq!(answer(&frames[1]), (2, "2"));
     assert_eq!(session.close().matches("does not start").count(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_app_in_an_app_image_follows_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().canonicalize().unwrap();
+    let (old, new) = (app_image("1", &at), app_image("2", &at));
+    let mut session = Session::open_in(dir, &old);
+    session.call(1, json!({}));
+    let frame = session.next();
+    assert_eq!(answer(&frame), (1, "1"));
+    assert_eq!(
+        frame["result"]["structuredContent"]["program"],
+        json!(at.join("mount1/app")),
+        "helpers start without opening the image again"
+    );
+    install(&new, &session.program);
+    assert_eq!(session.next()["method"], CHANGED);
+    session.call(2, json!({}));
+    let frame = session.next();
+    assert_eq!(answer(&frame), (2, "2"));
+    assert_eq!(
+        frame["result"]["structuredContent"]["libs"],
+        json!(format!("{}/lib:", at.join("mount2").display()))
+    );
+    session.close();
 }

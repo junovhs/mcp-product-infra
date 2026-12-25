@@ -9,7 +9,7 @@ fn main() {
     let schema = || json!({ "type": "object", "properties": {} });
     let version = |_: &_, args: &serde_json::Value| {
         std::thread::sleep(std::time::Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
-        Ok(json!({ "version": VERSION, "program": Program::current().path(), "size": args["text"].as_str().map(str::len) }))
+        Ok(json!({ "version": VERSION, "program": Program::current().path(), "libs": std::env::var("LIBS").ok(), "size": args["text"].as_str().map(str::len) }))
     };
     let mut config = ServerConfig::new("app", VERSION, ".")
         .tool(ToolSpec::read("version", "Which version answers.", schema(), version))
