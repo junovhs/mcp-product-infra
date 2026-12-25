@@ -1525,7 +1525,7 @@ fn resolve_owner_exe(owner_bin_name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn strip_deleted_marker(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_deleted_marker(exe: &Path) -> Option<PathBuf> {
     exe.to_str()?.strip_suffix(" (deleted)").map(PathBuf::from)
 }
 

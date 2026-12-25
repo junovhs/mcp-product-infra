@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `ServerConfig::follow_upgrades(Upgrade::new(["--version"]))`: a stdio server
+  without a resident owner moves to a newly installed version of its program
+  while the session stays open. It checks that the new program starts, then
+  becomes it with `exec`: same process id, same pipes. Requests already sent,
+  also half-received ones, are answered by the new version, and the client gets
+  `notifications/tools/list_changed`. A version that does not start is left
+  alone until the file changes again. Unix only; Windows keeps the version it
+  was started with.
+- `Program::current()`: where the running program is installed, right also after
+  an update replaced it, when Linux's `current_exe()` ends in ` (deleted)`. Use
+  it to start helper processes. `replaced()` tells whether another build is
+  installed there now.
+
 ## 0.3.0 - engineering mined from semmap's MCP; renamed to mcp-product-infra
 
 - Crate and repo renamed from `turnkey-mcp` to `mcp-product-infra` (unpublished,

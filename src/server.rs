@@ -19,8 +19,9 @@ use crate::types::{
     ExecutionPolicy, ToolContext, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     METHOD_NOT_FOUND, OWNER_SERVICE_UNAVAILABLE, PARSE_ERROR,
 };
+use crate::upgrade::Switch;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -32,6 +33,8 @@ pub const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
 /// JSON-RPC server-error code required when modern request metadata names a
 /// protocol revision this server does not implement.
 pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+#[cfg(unix)]
+const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     STATELESS_PROTOCOL_VERSION,
     "2025-11-25",
@@ -219,6 +222,9 @@ pub struct ServerConfig {
     /// yet). Keep true (the default) when app state exists, because writes
     /// require the resident single owner.
     pub sidecar_required: bool,
+    /// When present, a stdio server without a resident owner moves to a newly
+    /// installed version of its program. See [`ServerConfig::follow_upgrades`].
+    pub upgrade: Option<crate::upgrade::Upgrade>,
     /// Strictly serial transport: handle each request to completion (response
     /// written) before consuming the next, with no dispatch threads. Required
     /// when tool handlers redirect process-global state — most notably
@@ -262,6 +268,7 @@ impl ServerConfig {
             resources: None,
             sidecar: None,
             sidecar_required: true,
+            upgrade: None,
             serial: false,
             owner_prose: OwnerProse::default(),
             annotate_degraded_reads: None,
@@ -284,6 +291,20 @@ impl ServerConfig {
         hook: impl Fn(&ToolContext, &str, &mut Value) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         self.mutation_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Move to a newly installed version of the program while the session stays
+    /// open. Between two requests the server checks that the new program starts
+    /// and then becomes it: the process id and the pipes stay, requests already
+    /// sent are answered by the new version, and the client is told that the
+    /// tool list changed. State kept in memory starts over.
+    ///
+    /// Unix only; on Windows the server stays on the version it was started
+    /// with. A server with a [`SidecarConfig`] ignores it, because its resident
+    /// owner already follows the installed build.
+    pub fn follow_upgrades(mut self, upgrade: crate::upgrade::Upgrade) -> Self {
+        self.upgrade = Some(upgrade);
         self
     }
 
@@ -435,12 +456,30 @@ impl McpServer {
         };
 
         let (events_tx, events_rx) = mpsc::channel();
+        #[cfg(unix)]
+        let mut switch = self
+            .config
+            .upgrade
+            .clone()
+            .filter(|_| self.config.sidecar.is_none())
+            .map(Switch::new);
+        #[cfg(not(unix))]
+        let mut switch: Option<Switch> = None;
+        #[cfg(unix)]
+        match &switch {
+            Some(switch) => {
+                switch.input().read_into(events_tx.clone());
+                switch.watch(events_tx.clone());
+            }
+            None => spawn_stdin_reader(events_tx.clone()),
+        }
+        #[cfg(not(unix))]
         spawn_stdin_reader(events_tx.clone());
         spawn_parent_watchdog(&self.config.env_prefix, events_tx.clone());
 
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        self.run_event_loop(events_tx, events_rx, owner, &mut out)
+        self.run_event_loop(events_tx, events_rx, owner, switch.as_mut(), &mut out)
     }
 
     /// The transport event loop behind `run_stdio`, driven by injected event
@@ -450,8 +489,13 @@ impl McpServer {
         events_tx: mpsc::Sender<ServerEvent>,
         events_rx: mpsc::Receiver<ServerEvent>,
         owner: Option<OwnerEndpoint>,
+        #[cfg_attr(not(unix), allow(unused))] mut switch: Option<&mut Switch>,
         out: &mut impl Write,
     ) -> i32 {
+        #[cfg(unix)]
+        if switch.as_ref().is_some_and(|switch| switch.announce) {
+            let _ = writeln!(out, "{TOOLS_CHANGED}").and_then(|()| out.flush());
+        }
         // Serial mode: no dispatch threads exist at all — each request is
         // handled to completion (response written) on this thread before the
         // next event is consumed. Required for stdout-capture handlers (see
@@ -466,9 +510,12 @@ impl McpServer {
         let mut active_requests = 0usize;
         let mut input_closed = false;
         let mut shutdown_deadline: Option<Instant> = None;
+        // Taken from the channel by a switch that did not happen.
+        let mut held: VecDeque<ServerEvent> = VecDeque::new();
 
         loop {
             let event = match shutdown_deadline {
+                _ if !held.is_empty() => held.pop_front().expect("not empty"),
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -487,7 +534,23 @@ impl McpServer {
                 },
             };
 
+            #[cfg(unix)]
+            if let Some(switch) = switch.as_deref_mut() {
+                let idle = active_requests == 0 && !input_closed && held.is_empty();
+                let asked = matches!(event, ServerEvent::Line(_) | ServerEvent::ProgramReplaced);
+                if idle && asked && switch.due() {
+                    // Returns only when this stays the running version.
+                    held.extend(switch.go(|| {
+                        let mut waiting = vec![event];
+                        waiting.extend(events_rx.try_iter());
+                        waiting
+                    }));
+                    continue;
+                }
+            }
+
             match event {
+                ServerEvent::ProgramReplaced => {}
                 ServerEvent::Line(line) => {
                     if line.trim().is_empty() {
                         continue;
@@ -903,6 +966,9 @@ impl McpServer {
             .unwrap_or(DEFAULT_PROTOCOL_VERSION);
 
         let mut capabilities = json!({ "tools": {} });
+        if cfg!(unix) && self.config.upgrade.is_some() {
+            capabilities["tools"]["listChanged"] = json!(true);
+        }
         if self.config.resources.is_some() {
             capabilities["resources"] = json!({});
         }
@@ -1272,6 +1338,8 @@ fn attach_mutation_warning(value: &mut Value, warning: String) {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ServerEvent {
+    /// Another build of the program is installed.
+    ProgramReplaced,
     Line(String),
     InputClosed,
     ParentGone,
@@ -1846,7 +1914,7 @@ mod tests {
         drop(feeder);
 
         let mut out = Vec::new();
-        let code = server.run_event_loop(events_tx, events_rx, None, &mut out);
+        let code = server.run_event_loop(events_tx, events_rx, None, None, &mut out);
         assert_eq!(code, 0, "loop exits cleanly on input close");
 
         let ids: Vec<i64> = String::from_utf8(out)
@@ -1917,7 +1985,7 @@ mod tests {
 
         let mut out = Vec::new();
         assert_eq!(
-            server.run_event_loop(events_tx, events_rx, None, &mut out),
+            server.run_event_loop(events_tx, events_rx, None, None, &mut out),
             0
         );
         feed.join().unwrap();
@@ -1960,7 +2028,7 @@ mod tests {
 
         let mut out = Vec::new();
         assert_eq!(
-            server.run_event_loop(events_tx, events_rx, None, &mut out),
+            server.run_event_loop(events_tx, events_rx, None, None, &mut out),
             0
         );
         feed.join().unwrap();
